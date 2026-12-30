@@ -10,7 +10,6 @@
     eveningMood: { type: "mood", period: "evening", prop: "mood" },
     eveningUrge: { type: "urge", period: "evening", prop: "urge" }
   };
-  let db;
   let selectedDate = dateKey(new Date());
   let weekOffset = 0;
   let draft = blankRecord(selectedDate);
@@ -31,48 +30,90 @@
   function blankRecord(date) {
     return { date, morning: { mood: null, urge: null }, evening: { mood: null, urge: null }, comment: "", updatedAt: null };
   }
-  function openDB() {
-    return new Promise((resolve, reject) => {
-      if (!("indexedDB" in window)) return reject(new Error("このブラウザでは端末内保存が利用できません。"));
-      const req = indexedDB.open(DB_NAME, DB_VERSION);
-      req.onupgradeneeded = () => {
-        const database = req.result;
-        if (!database.objectStoreNames.contains(STORE)) database.createObjectStore(STORE, { keyPath: "date" });
-      };
-      req.onsuccess = () => resolve(req.result);
-      req.onerror = () => reject(req.error || new Error("保存領域を開けませんでした。"));
-    });
+  // Keep records and migration state in one atomic localStorage write.
+  const storageKey = DB_NAME + ":days:v1";
+  function readState() {
+    const raw = localStorage.getItem(storageKey);
+    if (raw === null) return { days: {}, migrated: false };
+    const state = JSON.parse(raw);
+    if (!state?.days || typeof state.days !== "object" || Array.isArray(state.days) ||
+        typeof state.migrated !== "boolean") throw new Error("保存形式を確認できません。");
+    return state;
+  }
+  function writeState(state) {
+    localStorage.setItem(storageKey, JSON.stringify(state));
   }
   function getRecord(date) {
-    return new Promise((resolve, reject) => {
-      const req = db.transaction(STORE, "readonly").objectStore(STORE).get(date);
-      req.onsuccess = () => resolve(req.result || blankRecord(date));
-      req.onerror = () => reject(req.error);
-    });
+    return readState().days[date] || blankRecord(date);
   }
   function getAllRecords() {
-    return new Promise((resolve, reject) => {
-      const req = db.transaction(STORE, "readonly").objectStore(STORE).getAll();
-      req.onsuccess = () => resolve(req.result || []);
-      req.onerror = () => reject(req.error);
-    });
+    return Object.values(readState().days).filter(Boolean);
   }
-  function putRecord(record) {
-    return new Promise((resolve, reject) => {
-      const tx = db.transaction(STORE, "readwrite");
-      tx.objectStore(STORE).put(record);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error || new Error("保存に失敗しました。"));
-      tx.onabort = () => reject(tx.error || new Error("保存が中断されました。"));
-    });
+  function putRecords(records) {
+    const state = readState();
+    for (const record of records) state.days[record.date] = record;
+    writeState(state);
   }
   function deleteRecord(date) {
+    const state = readState();
+    // Remember intentional clears until the legacy store becomes readable.
+    if (state.migrated) delete state.days[date];
+    else state.days[date] = null;
+    writeState(state);
+  }
+  function legacyRecords() {
     return new Promise((resolve, reject) => {
-      const tx = db.transaction(STORE, "readwrite");
-      tx.objectStore(STORE).delete(date);
-      tx.oncomplete = resolve;
-      tx.onerror = () => reject(tx.error);
+      const timer = setTimeout(() => reject(new Error("timeout")), 3000);
+      const fail = () => { clearTimeout(timer); reject(new Error("旧記録を読み込めません。")); };
+      const req = indexedDB.open(DB_NAME, DB_VERSION);
+      req.onerror = req.onblocked = fail;
+      req.onupgradeneeded = () => req.result.createObjectStore(STORE, { keyPath: "date" });
+      req.onsuccess = () => {
+        const db = req.result;
+        try {
+          const request = db.transaction(STORE, "readonly").objectStore(STORE).getAll();
+          request.onsuccess = () => { clearTimeout(timer); resolve(request.result); };
+          request.onerror = fail;
+        } catch { fail(); }
+        finally { db.close(); }
+      };
     });
+  }
+  async function prepareStorage() {
+    const initial = readState();
+    if (initial.migrated) return;
+    const notice = document.createElement("p");
+    notice.className = "status";
+    notice.setAttribute("role", "status");
+    $("saveStatus").after(notice);
+    notice.textContent = "旧版の記録を確認中…";
+    let records;
+    try {
+      records = await legacyRecords();
+    } catch {
+      notice.textContent = "旧版の記録は確認できません。表示・CSV出力は新版の記録のみです。旧版を読み取れる環境で再度開くと、未記入の日を移行します。";
+      return;
+    }
+    const state = readState();
+    if (state.migrated) { notice.remove(); return; }
+    let added = 0;
+    for (const record of records) {
+      if (Object.hasOwn(state.days, record.date)) continue;
+      state.days[record.date] = record;
+      added++;
+    }
+    for (const date of Object.keys(state.days)) {
+      if (!state.days[date]) delete state.days[date];
+    }
+    state.migrated = true;
+    try {
+      writeState(state);
+    } catch {
+      notice.textContent = "旧記録を移行できませんでした。旧版のデータは残っています。表示・CSV出力は新版の記録のみです。";
+      return;
+    }
+    if (!records.length) notice.remove();
+    else notice.textContent = "旧版から" + added + "日分を移行しました。同じ日付は新版を優先し、旧版の原本も残しています。";
   }
   function valueLabel(value, type) {
     if (value === null || value === undefined || value === "") return "—";
@@ -159,10 +200,10 @@
     pendingChanges = false;
     const job = saveQueue.then(async () => {
       if (empty) {
-        await deleteRecord(snapshot.date);
+        deleteRecord(snapshot.date);
       } else {
         snapshot.updatedAt = new Date().toISOString();
-        await putRecord(snapshot);
+        putRecords([snapshot]);
       }
       return true;
     });
@@ -174,7 +215,7 @@
     if (!ok) {
       if (selectedDate === snapshot.date) {
         pendingChanges = true;
-        $("saveStatus").textContent = "保存できませんでした。再度「保存」を押してください。";
+        $("saveStatus").textContent = "未保存です。端末の空き容量と保存設定を確認し、再度「保存」を押してください。";
       }
       return false;
     }
@@ -231,7 +272,9 @@ async function renderWeek() {
     canvas.width = Math.max(280, Math.round(rect.width * dpr));
     canvas.height = Math.round(cssHeight * dpr);
     canvas.style.height = `${cssHeight}px`;
-    const ctx = canvas.getContext("2d");
+    let ctx;
+    try { ctx = canvas.getContext("2d"); } catch { /* Keep the weekly table available. */ }
+    if (!ctx) { canvas.hidden = true; return; }
     ctx.scale(dpr, dpr);
     const w = canvas.width / dpr, h = cssHeight;
     const left = 28, right = 12, top = 16, bottom = 28;
@@ -327,16 +370,6 @@ async function renderWeek() {
     if(cell.length || row.length){row.push(cell.replace(/\r$/,""));rows.push(row);}
     return rows;
   }
-  function putRecords(records) {
-    return new Promise((resolve, reject) => {
-      const tx = db.transaction(STORE, "readwrite");
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error || new Error("CSVの保存に失敗しました。"));
-      tx.onabort = () => reject(tx.error || new Error("CSVの保存が中断されました。"));
-      const store = tx.objectStore(STORE);
-      records.forEach(record => store.put(record));
-    });
-  }
   async function importCSV(file) {
     const text = (await file.text()).replace(/^\uFEFF/, "");
     const rows = parseCSV(text);
@@ -387,7 +420,9 @@ async function renderWeek() {
     $("saveBtn").addEventListener("click", () => saveDraft(true));
     $("weekPrev").addEventListener("click", async () => { weekOffset--; await renderWeek(); });
 $("weekNext").addEventListener("click", async () => { weekOffset++; await renderWeek(); });
-    $("exportBtn").addEventListener("click", exportCSV);
+    $("exportBtn").addEventListener("click", () => exportCSV().catch(() => {
+      $("dataStatus").textContent = "CSVを書き出せませんでした。";
+    }));
     $("importBtn").addEventListener("click", () => $("importFile").click());
     $("importFile").addEventListener("change", async e => {
       const file=e.target.files?.[0]; if(!file) return;
@@ -407,27 +442,30 @@ document.addEventListener("visibilitychange", () => {
   }
 });
   }
+  async function setupOffline() {
+    try {
+      if (!navigator.serviceWorker) throw new Error();
+      const registration = await navigator.serviceWorker.register("./service-worker.js");
+      await registration.update();
+      $("offlineStatus").textContent = "オフライン機能：更新を確認しました。";
+    } catch {
+      $("offlineStatus").textContent = "オフライン起動を確認できません。次回はオンラインで開いてください。";
+    }
+  }
   async function main() {
-  setupEvents();
-  try {
-    db = await openDB();
-    weekOffset = 0;
-    selectedDate = dateKey(new Date());
-    await loadDate(selectedDate);
-    await renderWeek();
-    if ("serviceWorker" in navigator && location.protocol.startsWith("http")) {
-        navigator.serviceWorker.register("./service-worker.js")
-          .then(async registration => {
-  await registration.update();
-  $("offlineStatus").textContent = "オフライン機能：更新を確認しました。";
-})
-          .catch(() => { $("offlineStatus").textContent = "オフライン機能の準備に失敗しました。オンラインで再読み込みしてください。"; });
-      } else {
-        $("offlineStatus").textContent = "オフライン機能を利用するにはHTTPSで開いてください。";
-      }
-    } catch (e) {
-      $("saveStatus").textContent = e.message || "アプリを初期化できませんでした。";
-      $("offlineStatus").textContent = "保存機能を利用できません。Safariのプライベートブラウズを避けてください。";
+    const mainArea = document.querySelector("main");
+    mainArea.inert = true;
+    void setupOffline();
+    try {
+      await prepareStorage();
+      if (!await loadDate(dateKey(new Date()))) throw new Error();
+      await renderWeek();
+      setupEvents();
+      mainArea.inert = false;
+    } catch {
+      mainArea.inert = false;
+      mainArea.querySelectorAll("button, input, textarea").forEach(el => el.disabled = true);
+      $("saveStatus").textContent = "端末内の記録を開けません。サイトデータは削除せず、保存設定を確認して再読み込みしてください。";
     }
   }
   main();
